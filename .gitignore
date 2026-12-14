@@ -1,1 +1,2 @@
-documentos/
+node_modules/
+.env
