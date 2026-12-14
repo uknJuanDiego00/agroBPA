@@ -1,0 +1,83 @@
+name: Release Management
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Etiqueta de versión propuesta (ej. v1.0.0)
+        required: true
+        type: string
+      confirm_publish:
+        description: Confirmar publicación en GitHub Releases (requiere variable ENABLE_AUTO_RELEASE=true y rama main)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    name: Preparación y Validación de Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout del repositorio con historial
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Validar rama autorizada y formato de versión
+        shell: bash
+        run: |
+          if [ "${{ github.ref_name }}" != "main" ]; then
+            echo "::error::[CONFIG_ERROR] Los releases solo pueden prepararse desde la rama 'main'. Rama actual: '${{ github.ref_name }}'."
+            exit 1
+          fi
+
+          VERSION="${{ inputs.version }}"
+          if ! echo "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::[CONFIG_ERROR] La versión '${VERSION}' debe cumplir formato vMAJOR.MINOR.PATCH (ej. v1.0.0) una vez adoptada la política de versionamiento."
+            exit 1
+          fi
+
+          if git rev-parse "$VERSION" >/dev/null 2>&1; then
+            echo "::error::[CONFIG_ERROR] La etiqueta '${VERSION}' ya existe en el repositorio."
+            exit 1
+          fi
+
+      - name: Generar borrador de notas de versión
+        shell: bash
+        run: |
+          mkdir -p release-notes
+          LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
+          {
+            echo "# Notas de Versión — ${{ inputs.version }}"
+            echo ""
+            if [ -n "$LAST_TAG" ]; then
+              echo "Cambios desde \`${LAST_TAG}\` hasta \`${{ github.sha }}\`:"
+              echo ""
+              git log "${LAST_TAG}..HEAD" --pretty=format:"- %s (%h)"
+            else
+              echo "Historial inicial hasta \`${{ github.sha }}\`:"
+              echo ""
+              git log -n 30 --pretty=format:"- %s (%h)"
+            fi
+          } > release-notes/RELEASE_NOTES.md
+
+          cat release-notes/RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${{ inputs.confirm_publish }}" = "true" ] && [ "${{ vars.ENABLE_AUTO_RELEASE }}" != "true" ]; then
+            echo "::warning::[CONFIG_NOTICE] Publicación automática deshabilitada hasta establecer política formal de versionamiento (vars.ENABLE_AUTO_RELEASE != 'true'). Solo se generó borrador."
+          fi
+
+      - name: Subir borrador de notas de versión
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-notes-${{ inputs.version }}
+          path: release-notes/RELEASE_NOTES.md
+          retention-days: 30

@@ -1,0 +1,254 @@
+name: Security Audit
+
+on:
+  pull_request:
+    branches:
+      - develop
+      - main
+  push:
+    branches:
+      - develop
+      - main
+  schedule:
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secret-scan:
+    name: Detección de Secretos y Archivos Sensibles
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout del repositorio con historial completo
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Ejecutar Gitleaks para detección de secretos expuestos
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+
+      - name: Verificar archivos sensibles rastreados y patrones peligrosos en código
+        shell: bash
+        run: |
+          TRACKED_ENV=$(git ls-files | grep -E '(^|/)\.env($|\.(local|prod|production|staging|dev)$)' || true)
+          if [ -n "$TRACKED_ENV" ]; then
+            echo "::error::[SECURITY_ERROR] Archivo .env rastreado en Git: ${TRACKED_ENV}"
+            exit 1
+          fi
+
+          # Detectar cadenas sospechosas de conexión o secretos literales sin imprimir valores
+          if git grep -nE 'mongodb(\+srv)?://[^/\s]+:[^@\s]+@' -- ':!*.md' ':!.env.example' ':!backend/.env.example' >/dev/null 2>&1; then
+            echo "::error::[SECURITY_ERROR] Se detectó una URI de MongoDB con credenciales embebidas en el código fuente."
+            exit 1
+          fi
+
+  workflow-permissions-audit:
+    name: Auditoría de Permisos y Seguridad en Workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Verificar privilegio mínimo y pinned SHAs en .github/workflows
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const dir = ".github/workflows";
+            if (!fs.existsSync(dir)) process.exit(0);
+            let errors = 0;
+
+            const forbiddenPerm = ["write", "all"].join("-");
+            const forbiddenEvent = ["pull", "request", "target"].join("_");
+
+            for (const file of fs.readdirSync(dir).filter((f) => /\.ya?ml$/.test(f))) {
+              const full = path.join(dir, file);
+              const content = fs.readFileSync(full, "utf8");
+
+              if (content.includes(forbiddenPerm)) {
+                console.error(`::error file=${full}::[SECURITY_ERROR] Uso prohibido de permisos ${forbiddenPerm} en ${file}`);
+                errors++;
+              }
+              if (content.includes(forbiddenEvent)) {
+                console.error(`::error file=${full}::[SECURITY_ERROR] Uso peligroso de ${forbiddenEvent} en ${file}`);
+                errors++;
+              }
+              if (!/^permissions:/m.test(content)) {
+                console.error(`::error file=${full}::[SECURITY_ERROR] Falta declaración explícita de permissions en ${file}`);
+                errors++;
+              }
+              if (!/timeout-minutes:/m.test(content)) {
+                console.error(`::error file=${full}::[CONFIG_ERROR] Falta timeout-minutes en ${file}`);
+                errors++;
+              }
+
+              const usesRegex = /^\s*(?:-\s+)?uses:\s*([^\s#]+)/gm;
+              let m;
+              while ((m = usesRegex.exec(content)) !== null) {
+                const ref = m[1].trim();
+                if (ref.startsWith("./")) continue;
+                const parts = ref.split("@");
+                if (parts.length !== 2 || !/^[0-9a-f]{40}$/i.test(parts[1])) {
+                  console.error(`::error file=${full}::[SECURITY_ERROR] Acción externa sin SHA completo fijado (${ref}) en ${file}`);
+                  errors++;
+                }
+              }
+            }
+
+            if (errors > 0) process.exit(1);
+            console.log("[Security] Todos los workflows cumplen privilegio mínimo, timeout y SHA pinning.");
+          '
+
+  dependency-audit:
+    name: Auditoría de Dependencias (npm audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Detectar package.json y package-lock.json
+        id: detect
+        shell: bash
+        run: |
+          if [ -f "backend/package.json" ]; then
+            echo "app_dir=backend" >> "$GITHUB_OUTPUT"
+            echo "has_pkg=true" >> "$GITHUB_OUTPUT"
+          elif [ -f "package.json" ]; then
+            echo "app_dir=." >> "$GITHUB_OUTPUT"
+            echo "has_pkg=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "app_dir=" >> "$GITHUB_OUTPUT"
+            echo "has_pkg=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ -f "backend/package-lock.json" ]; then
+            echo "lock_path=backend/package-lock.json" >> "$GITHUB_OUTPUT"
+            echo "has_lock=true" >> "$GITHUB_OUTPUT"
+          elif [ -f "package-lock.json" ]; then
+            echo "lock_path=package-lock.json" >> "$GITHUB_OUTPUT"
+            echo "has_lock=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "lock_path=" >> "$GITHUB_OUTPUT"
+            echo "has_lock=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validar disponibilidad de manifiesto de dependencias
+        if: steps.detect.outputs.has_pkg != 'true' || steps.detect.outputs.has_lock != 'true'
+        shell: bash
+        run: |
+          echo "::error::[CONFIG_ERROR] No existe package.json o package-lock.json en backend/ ni en la raíz para auditar dependencias."
+          exit 1
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: ${{ steps.detect.outputs.lock_path }}
+
+      - name: Ejecutar npm audit y clasificar vulnerabilidades por severidad
+        working-directory: ${{ steps.detect.outputs.app_dir }}
+        shell: bash
+        run: |
+          mkdir -p audit-reports
+          set +e
+          npm audit --json > audit-reports/npm-audit.json
+          AUDIT_EXIT=$?
+          set -e
+
+          node -e '
+            const fs = require("node:fs");
+            const report = JSON.parse(fs.readFileSync("audit-reports/npm-audit.json", "utf8"));
+            const v = (report.metadata && report.metadata.vulnerabilities) || {};
+            const critical = v.critical || 0;
+            const high = v.high || 0;
+            const moderate = v.moderate || 0;
+            const low = v.low || 0;
+
+            const summary = [
+              "### Auditoría de Dependencias (npm audit)",
+              `- **Críticas:** ${critical}`,
+              `- **Altas:** ${high}`,
+              `- **Moderadas:** ${moderate}`,
+              `- **Bajas:** ${low}`
+            ].join("\n") + "\n";
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
+
+            if (critical > 0 || high > 0) {
+              console.error(`::error::[SECURITY_ERROR] Se detectaron vulnerabilidades bloqueantes (críticas: ${critical}, altas: ${high}).`);
+              process.exit(1);
+            }
+          '
+
+          if [ "$AUDIT_EXIT" -ne 0 ]; then
+            echo "::warning::[SECURITY_NOTICE] npm audit reportó vulnerabilidades de severidad moderada/baja."
+          fi
+
+      - name: Subir reporte de auditoría npm
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-audit-report
+          path: ${{ steps.detect.outputs.app_dir }}/audit-reports/npm-audit.json
+          retention-days: 30
+          if-no-files-found: warn
+
+  codeql:
+    name: Análisis Estático (GitHub CodeQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Detectar código fuente JavaScript/TypeScript analizable
+        id: detect_js
+        shell: bash
+        run: |
+          COUNT=$(find . -path ./node_modules -prune -o -path ./backend/node_modules -prune -o -path ./.git -prune -o -type f \( -name "*.js" -o -name "*.mjs" -o -name "*.cjs" -o -name "*.ts" \) -size +0c -print | wc -l)
+          if [ "$COUNT" -gt 0 ]; then
+            echo "has_js=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_js=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::[SECURITY_NOTICE] CodeQL no encontró archivos .js/.mjs/.cjs/.ts no vacíos en esta rama."
+          fi
+
+      - name: Inicializar CodeQL
+        if: steps.detect_js.outputs.has_js == 'true'
+        uses: github/codeql-action/init@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          languages: javascript-typescript
+          queries: security-extended
+
+      - name: Autobuild CodeQL
+        if: steps.detect_js.outputs.has_js == 'true'
+        uses: github/codeql-action/autobuild@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+
+      - name: Ejecutar análisis CodeQL
+        if: steps.detect_js.outputs.has_js == 'true'
+        uses: github/codeql-action/analyze@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          category: "/language:javascript-typescript"

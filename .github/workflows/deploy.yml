@@ -1,0 +1,125 @@
+name: Controlled Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Ambiente objetivo de despliegue
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+      dry_run:
+        description: Ejecutar solo validación previa sin desplegar
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy-staging:
+    name: Despliegue Staging (desde develop)
+    if: inputs.environment == 'staging'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: staging
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Validar rama autorizada para Staging
+        shell: bash
+        run: |
+          if [ "${{ github.ref_name }}" != "develop" ]; then
+            echo "::error::[CONFIG_ERROR] Staging solo puede desplegarse desde la rama 'develop'. Rama actual: '${{ github.ref_name }}'."
+            exit 1
+          fi
+
+      - name: Validar configuración, secretos y proveedor de despliegue
+        shell: bash
+        env:
+          HAS_MONGO: ${{ secrets.MONGODB_CNX != '' }}
+          HAS_JWT: ${{ secrets.JWT_SECRET != '' }}
+          HAS_DEPLOY_TARGET: ${{ secrets.DEPLOY_WEBHOOK_URL != '' }}
+        run: |
+          echo "Evaluando requisitos del ambiente staging (sin exponer valores)..."
+          if [ "$HAS_MONGO" != "true" ] || [ "$HAS_JWT" != "true" ]; then
+            echo "::error::[CONFIG_ERROR] Faltan secretos obligatorios en el GitHub Environment 'staging' (MONGODB_CNX y/o JWT_SECRET)."
+            exit 1
+          fi
+
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            echo "::notice::Modo dry_run activado. Validación previa completada sin ejecutar despliegue."
+            exit 0
+          fi
+
+          if [ "$HAS_DEPLOY_TARGET" != "true" ]; then
+            echo "::error::[CONFIG_ERROR] No existe proveedor de hosting ni DEPLOY_WEBHOOK_URL configurado en 'staging'. Consulta docs/devops/github-secrets.md."
+            exit 1
+          fi
+
+          echo "::error::[CONFIG_ERROR] Integración específica con el proveedor de hosting pendiente de definir tras confirmar plataforma."
+          exit 1
+
+      - name: Verificación de salud posterior al despliegue (si APP_BASE_URL está definida)
+        if: inputs.dry_run == false && vars.APP_BASE_URL != ''
+        shell: bash
+        run: |
+          curl -fsS --retry 3 --retry-delay 5 "${{ vars.APP_BASE_URL }}/api/health"
+
+  deploy-production:
+    name: Despliegue Producción (desde main)
+    if: inputs.environment == 'production'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Validar rama autorizada para Producción
+        shell: bash
+        run: |
+          if [ "${{ github.ref_name }}" != "main" ]; then
+            echo "::error::[CONFIG_ERROR] Producción solo puede desplegarse desde la rama protegida 'main'. Rama actual: '${{ github.ref_name }}'."
+            exit 1
+          fi
+
+      - name: Validar configuración, secretos y proveedor de despliegue
+        shell: bash
+        env:
+          HAS_MONGO: ${{ secrets.MONGODB_CNX != '' }}
+          HAS_JWT: ${{ secrets.JWT_SECRET != '' }}
+          HAS_DEPLOY_TARGET: ${{ secrets.DEPLOY_WEBHOOK_URL != '' }}
+        run: |
+          echo "Evaluando requisitos del ambiente production (sin exponer valores)..."
+          if [ "$HAS_MONGO" != "true" ] || [ "$HAS_JWT" != "true" ]; then
+            echo "::error::[CONFIG_ERROR] Faltan secretos obligatorios en el GitHub Environment 'production' (MONGODB_CNX y/o JWT_SECRET)."
+            exit 1
+          fi
+
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            echo "::notice::Modo dry_run activado. Validación previa completada sin ejecutar despliegue."
+            exit 0
+          fi
+
+          if [ "$HAS_DEPLOY_TARGET" != "true" ]; then
+            echo "::error::[CONFIG_ERROR] No existe proveedor de hosting ni DEPLOY_WEBHOOK_URL configurado en 'production'. Consulta docs/devops/github-secrets.md."
+            exit 1
+          fi
+
+          echo "::error::[CONFIG_ERROR] Integración específica con el proveedor de hosting pendiente de definir tras confirmar plataforma."
+          exit 1
+
+      - name: Verificación de salud posterior al despliegue (si APP_BASE_URL está definida)
+        if: inputs.dry_run == false && vars.APP_BASE_URL != ''
+        shell: bash
+        run: |
+          curl -fsS --retry 3 --retry-delay 5 "${{ vars.APP_BASE_URL }}/api/health"

@@ -1,0 +1,143 @@
+name: Continuous Integration (CI)
+
+on:
+  pull_request:
+    branches:
+      - develop
+      - main
+  push:
+    branches:
+      - develop
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Detección de Entorno y Proyecto
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      app_dir: ${{ steps.detect.outputs.app_dir }}
+      has_pkg: ${{ steps.detect.outputs.has_pkg }}
+      has_lock: ${{ steps.detect.outputs.has_lock }}
+      has_mongoose: ${{ steps.detect.outputs.has_mongoose }}
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Inspeccionar estructura y dependencias reales
+        id: detect
+        shell: bash
+        run: |
+          if [ -f "backend/package.json" ]; then
+            APP_DIR="backend"
+            HAS_PKG="true"
+          elif [ -f "package.json" ]; then
+            APP_DIR="."
+            HAS_PKG="true"
+          else
+            APP_DIR=""
+            HAS_PKG="false"
+          fi
+
+          if [ "$HAS_PKG" != "true" ]; then
+            echo "::error::[CONFIG_ERROR] No existe package.json en backend/ ni en la raíz. La rama actual aún no contiene el código ejecutable del backend."
+            exit 1
+          fi
+
+          if [ -f "${APP_DIR}/package-lock.json" ]; then
+            HAS_LOCK="true"
+          else
+            echo "::error::[DEPENDENCY_ERROR] Falta ${APP_DIR}/package-lock.json requerido para instalación reproducible con npm ci."
+            exit 1
+          fi
+
+          HAS_MONGOOSE=$(node -e '
+            const pkg = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+            const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+            process.stdout.write(String(Boolean(deps.mongoose)));
+          ' "${APP_DIR}/package.json")
+
+          echo "app_dir=${APP_DIR}" >> "$GITHUB_OUTPUT"
+          echo "has_pkg=${HAS_PKG}" >> "$GITHUB_OUTPUT"
+          echo "has_lock=${HAS_LOCK}" >> "$GITHUB_OUTPUT"
+          echo "has_mongoose=${HAS_MONGOOSE}" >> "$GITHUB_OUTPUT"
+
+  code-quality:
+    name: Calidad de Código
+    needs: prepare
+    uses: ./.github/workflows/code-quality.yml
+    with:
+      node-version: "20"
+
+  build:
+    name: Construcción y Compatibilidad
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["20", "22"]
+    uses: ./.github/workflows/build.yml
+    with:
+      node-version: ${{ matrix.node-version }}
+
+  tests:
+    name: Pruebas Automatizadas
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["20", "22"]
+    uses: ./.github/workflows/tests.yml
+    with:
+      node-version: ${{ matrix.node-version }}
+
+  database-tests:
+    name: Validación MongoDB
+    needs: prepare
+    if: needs.prepare.outputs.has_mongoose == 'true'
+    uses: ./.github/workflows/database-tests.yml
+
+  ci-gate:
+    name: CI Quality Gate
+    needs: [prepare, code-quality, build, tests, database-tests]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluar resultados obligatorios de CI
+        shell: bash
+        run: |
+          {
+            echo "## Resumen de Integración Continua (CI)"
+            echo "- **Rama / Ref:** \`${{ github.ref_name }}\`"
+            echo "- **Directorio detectado:** \`${{ needs.prepare.outputs.app_dir || 'N/A' }}\`"
+            echo "- **prepare:** ${{ needs.prepare.result }}"
+            echo "- **code-quality:** ${{ needs.code-quality.result }}"
+            echo "- **build:** ${{ needs.build.result }}"
+            echo "- **tests:** ${{ needs.tests.result }}"
+            echo "- **database-tests:** ${{ needs.database-tests.result }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for result in \
+            "${{ needs.prepare.result }}" \
+            "${{ needs.code-quality.result }}" \
+            "${{ needs.build.result }}" \
+            "${{ needs.tests.result }}"; do
+            if [ "$result" != "success" ]; then
+              echo "::error::[CI_GATE_ERROR] Uno o más controles obligatorios de CI fallaron o fueron omitidos (${result})."
+              exit 1
+            fi
+          done
+
+          if [ "${{ needs.prepare.outputs.has_mongoose }}" = "true" ] && [ "${{ needs.database-tests.result }}" != "success" ]; then
+            echo "::error::[DB_GATE_ERROR] La validación obligatoria de MongoDB no finalizó exitosamente (${{ needs.database-tests.result }})."
+            exit 1
+          fi

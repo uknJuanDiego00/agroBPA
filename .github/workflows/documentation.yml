@@ -1,0 +1,151 @@
+name: Documentation Validation
+
+on:
+  pull_request:
+    branches:
+      - develop
+      - main
+    paths:
+      - "**/*.md"
+      - "docs/**"
+      - ".env.example"
+      - "backend/.env.example"
+      - ".github/PULL_REQUEST_TEMPLATE.md"
+      - "openapi.*"
+      - "swagger.*"
+  push:
+    branches:
+      - develop
+      - main
+    paths:
+      - "**/*.md"
+      - "docs/**"
+      - ".env.example"
+      - "backend/.env.example"
+      - ".github/PULL_REQUEST_TEMPLATE.md"
+      - "openapi.*"
+      - "swagger.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-docs:
+    name: Validación de Documentación y Variables de Entorno
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+
+      - name: Validar estructura, enlaces internos, Markdown y .env.example
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+
+            let errors = 0;
+            let warnings = 0;
+
+            if (!fs.existsSync("README.md") || fs.statSync("README.md").size === 0) {
+              console.error("::error::[DOC_ERROR] Falta README.md o se encuentra vacío.");
+              errors++;
+            }
+
+            if (!fs.existsSync("CONTRIBUTING.md") || fs.statSync("CONTRIBUTING.md").size === 0) {
+              console.error("::error::[DOC_ERROR] Falta CONTRIBUTING.md o se encuentra vacío.");
+              errors++;
+            }
+
+            function walk(dir, acc = []) {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (entry.name === "node_modules" || entry.name === ".git") continue;
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walk(full, acc);
+                else acc.push(full);
+              }
+              return acc;
+            }
+
+            const allFiles = walk(".");
+            const mdFiles = allFiles.filter((f) => f.endsWith(".md"));
+
+            for (const md of mdFiles) {
+              const stat = fs.statSync(md);
+              if (stat.size === 0) {
+                console.warn(`::warning file=${md}::[DOC_NOTICE] Archivo Markdown vacío (0 bytes): ${md}`);
+                warnings++;
+                continue;
+              }
+              const content = fs.readFileSync(md, "utf8");
+              // Validar bloques de código cerrados (número par de ```)
+              const fenceCount = (content.match(/^```/gm) || []).length;
+              if (fenceCount % 2 !== 0) {
+                console.error(`::error file=${md}::[DOC_ERROR] Bloque de código Markdown sin cerrar en ${md}`);
+                errors++;
+              }
+
+              // Validar enlaces relativos locales (excluyendo URLs http/https/mailto/anchors)
+              const linkRegex = /\[[^\]]+\]\(([^)]+)\)/g;
+              let m;
+              while ((m = linkRegex.exec(content)) !== null) {
+                const rawTarget = m[1].trim().split(" ")[0];
+                if (!rawTarget || /^(https?:|mailto:|#|file:)/i.test(rawTarget)) continue;
+                const cleanTarget = rawTarget.split("#")[0];
+                if (!cleanTarget) continue;
+                const resolved = path.resolve(path.dirname(md), cleanTarget);
+                if (!fs.existsSync(resolved)) {
+                  console.error(`::error file=${md}::[DOC_ERROR] Enlace relativo roto "${rawTarget}" en ${md}`);
+                  errors++;
+                }
+              }
+            }
+
+            // Validar .env.example si existe (sin imprimir valores)
+            const envExamples = [".env.example", "backend/.env.example"].filter((f) => fs.existsSync(f));
+            for (const envFile of envExamples) {
+              const lines = fs.readFileSync(envFile, "utf8").split(/\r?\n/);
+              for (let i = 0; i < lines.length; i++) {
+                const line = lines[i].trim();
+                if (!line || line.startsWith("#")) continue;
+                const idx = line.indexOf("=");
+                if (idx <= 0) {
+                  console.error(`::error file=${envFile},line=${i + 1}::[DOC_ERROR] Formato inválido en ${envFile} línea ${i + 1}`);
+                  errors++;
+                }
+              }
+            }
+
+            // Validar sintaxis JSON si existe OpenAPI/Swagger JSON
+            for (const spec of ["openapi.json", "swagger.json", "docs/openapi.json"]) {
+              if (fs.existsSync(spec)) {
+                try {
+                  JSON.parse(fs.readFileSync(spec, "utf8"));
+                } catch (e) {
+                  console.error(`::error file=${spec}::[DOC_ERROR] JSON OpenAPI inválido en ${spec}: ${e.message}`);
+                  errors++;
+                }
+              }
+            }
+
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
+              "### Validación de Documentación",
+              `- **Archivos Markdown revisados:** ${mdFiles.length}`,
+              `- **Archivos .env.example detectados:** ${envExamples.length}`,
+              `- **Advertencias (archivos vacíos):** ${warnings}`,
+              `- **Errores detectados:** ${errors}`
+            ].join("\n") + "\n");
+
+            if (errors > 0) process.exit(1);
+          '

@@ -1,0 +1,130 @@
+name: Pull Request Governance
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+    branches:
+      - develop
+      - main
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-control-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-policy-and-classification:
+    name: Política de Ramas, Descripción y Clasificación de Cambios
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Validar flujo de ramas y descripción del Pull Request
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const base = pr.base.ref;
+            const head = pr.head.ref;
+            const body = (pr.body || "").trim();
+
+            core.summary.addHeading("Control de Pull Request — AgroBPA", 2);
+            core.summary.addRaw(`- **Rama origen:** \`${head}\`\n- **Rama destino:** \`${base}\`\n`);
+
+            if (base === "main") {
+              const allowedToMain = head === "develop" || head.startsWith("hotfix/");
+              if (!allowedToMain) {
+                core.setFailed(`[PR_POLICY_ERROR] Solo se permiten Pull Requests hacia 'main' desde 'develop' o 'hotfix/*'. Origen actual: '${head}'.`);
+                return;
+              }
+            }
+
+            if (base === "develop") {
+              const recommendedPrefixes = [
+                "feature/", "feat/", "bugfix/", "fix/", "hotfix/",
+                "docs/", "chore/", "refactor/", "test/", "devops", "dependabot/"
+              ];
+              const matchesRecommended = recommendedPrefixes.some((p) => head.startsWith(p));
+              if (!matchesRecommended) {
+                core.warning(`[PR_POLICY_NOTICE] La rama origen '${head}' no sigue la convención recomendada (feature/*, bugfix/*, hotfix/*, docs/*, devops).`);
+              }
+            }
+
+            if (body.length < 20) {
+              core.setFailed("[PR_POLICY_ERROR] El Pull Request debe incluir una descripción útil (mínimo 20 caracteres explicando qué cambia y cómo se validó).");
+              return;
+            }
+
+            core.summary.addRaw("- **Política de ramas y descripción:** Aprobada\n");
+            await core.summary.write();
+
+      - name: Clasificar archivos modificados por dominio
+        id: changes
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        with:
+          filters: |
+            backend:
+              - 'backend/**'
+              - 'src/**'
+              - 'controllers/**'
+              - 'services/**'
+              - 'routes/**'
+              - 'middlewares/**'
+              - 'helpers/**'
+              - 'validations/**'
+              - 'server.js'
+              - 'app.js'
+            database:
+              - '**/models/**'
+              - '**/database/**'
+              - 'backend/models/**'
+              - 'backend/database/**'
+            security:
+              - '**/middlewares/validar-jwt*'
+              - '**/middlewares/autorizar*'
+              - '**/middlewares/validar-finca*'
+              - '**/middlewares/rate-limit*'
+              - '**/helpers/generar-jwt*'
+              - '**/controllers/auth*'
+              - '**/routes/auth*'
+              - '**/config/env*'
+              - '.env.example'
+              - 'backend/.env.example'
+              - '.github/workflows/**'
+            testing:
+              - 'tests/**'
+              - 'backend/tests/**'
+              - '**/vitest.config.*'
+              - '**/*.test.*'
+              - '**/*.spec.*'
+            documentation:
+              - '**/*.md'
+              - 'docs/**'
+            dependencies:
+              - '**/package.json'
+              - '**/package-lock.json'
+              - 'package.json'
+              - 'package-lock.json'
+
+      - name: Publicar clasificación e impacto sensible en resumen
+        shell: bash
+        run: |
+          {
+            echo "### Áreas Impactadas"
+            echo "- **backend:** ${{ steps.changes.outputs.backend }}"
+            echo "- **database:** ${{ steps.changes.outputs.database }}"
+            echo "- **security (sensible):** ${{ steps.changes.outputs.security }}"
+            echo "- **testing:** ${{ steps.changes.outputs.testing }}"
+            echo "- **documentation:** ${{ steps.changes.outputs.documentation }}"
+            echo "- **dependencies:** ${{ steps.changes.outputs.dependencies }}"
+            if [ "${{ steps.changes.outputs.security }}" = "true" ]; then
+              echo ""
+              echo "> [!WARNING]"
+              echo "> Este Pull Request modifica archivos sensibles de seguridad, autenticación, permisos, entorno o workflows. Requiere revisión humana obligatoria."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,173 @@
+name: Post-Merge Validation
+
+on:
+  push:
+    branches:
+      - develop
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: post-merge-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  post-merge-smoke:
+    name: Verificación Post-Merge (Arranque y Health Checks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Detectar ubicación del backend y entrypoint
+        id: detect
+        shell: bash
+        run: |
+          if [ -f "backend/package.json" ]; then
+            APP_DIR="backend"
+          elif [ -f "package.json" ]; then
+            APP_DIR="."
+          else
+            echo "::error::[CONFIG_ERROR] No existe package.json en la rama integrada (${{ github.ref_name }}). No se puede verificar arranque post-merge."
+            exit 1
+          fi
+
+          if [ ! -f "${APP_DIR}/package-lock.json" ]; then
+            echo "::error::[DEPENDENCY_ERROR] Falta ${APP_DIR}/package-lock.json para validación post-merge."
+            exit 1
+          fi
+
+          if [ -f "${APP_DIR}/server.js" ] && [ -s "${APP_DIR}/server.js" ]; then
+            ENTRY="server.js"
+          elif [ -f "${APP_DIR}/app.js" ] && [ -s "${APP_DIR}/app.js" ]; then
+            ENTRY="app.js"
+          else
+            echo "::error::[CONFIG_ERROR] No se encontró entrypoint ejecutable (server.js o app.js no vacío) en '${APP_DIR}'."
+            exit 1
+          fi
+
+          echo "app_dir=${APP_DIR}" >> "$GITHUB_OUTPUT"
+          echo "lock_path=${APP_DIR}/package-lock.json" >> "$GITHUB_OUTPUT"
+          echo "entry=${ENTRY}" >> "$GITHUB_OUTPUT"
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: ${{ steps.detect.outputs.lock_path }}
+
+      - name: Instalación reproducible
+        working-directory: ${{ steps.detect.outputs.app_dir }}
+        shell: bash
+        run: npm ci
+
+      - name: Levantar MongoDB aislado (rs0) para smoke test post-merge
+        shell: bash
+        run: |
+          docker rm -f agrobpa-postmerge-mongo >/dev/null 2>&1 || true
+          docker run -d --name agrobpa-postmerge-mongo -p 27019:27017 mongo:7.0 --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do
+            if docker exec agrobpa-postmerge-mongo mongosh --quiet --eval "db.runCommand({ ping: 1 }).ok" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec agrobpa-postmerge-mongo mongosh --quiet --eval '
+            try { rs.status(); } catch (e) { rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "localhost:27019" }] }); }
+          '
+          for i in $(seq 1 30); do
+            IS_PRIMARY=$(docker exec agrobpa-postmerge-mongo mongosh --quiet --eval "rs.isMaster().ismaster" 2>/dev/null || echo "false")
+            if [ "$IS_PRIMARY" = "true" ]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::[INFRA_ERROR] MongoDB efímero post-merge no quedó listo en 30s."
+          exit 1
+
+      - name: Iniciar servidor y validar endpoints de salud (/health y /api/health)
+        working-directory: ${{ steps.detect.outputs.app_dir }}
+        shell: bash
+        env:
+          NODE_ENV: test
+          PUERTO: "3099"
+          PORT: "3099"
+          MONGODB_CNX: mongodb://localhost:27019/agrobpa_postmerge?replicaSet=rs0
+          JWT_SECRET: ci-postmerge-smoke-secret-agrobpa-32chars
+          JWT_EXPIRA: 1h
+          JWT_REFRESH_EXPIRA: 1d
+        run: |
+          node "${{ steps.detect.outputs.entry }}" > postmerge-server.log 2>&1 &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID >/dev/null 2>&1 || true" EXIT
+
+          READY=false
+          for i in $(seq 1 25); do
+            if curl -fsS http://localhost:3099/health >/dev/null 2>&1; then
+              READY=true
+              break
+            fi
+            if ! kill -0 "$SERVER_PID" >/dev/null 2>&1; then
+              echo "::error::[CODE_ERROR] El servidor terminó inesperadamente durante el arranque post-merge."
+              cat postmerge-server.log
+              exit 1
+            fi
+            sleep 1
+          done
+
+          if [ "$READY" != "true" ]; then
+            echo "::error::[INFRA_ERROR] El endpoint /health no respondió en el tiempo esperado."
+            cat postmerge-server.log
+            exit 1
+          fi
+
+          HEALTH_BODY=$(curl -fsS http://localhost:3099/health)
+          echo "Respuesta /health: ${HEALTH_BODY}"
+
+          if curl -fsS http://localhost:3099/api/health >/dev/null 2>&1; then
+            API_HEALTH_BODY=$(curl -fsS http://localhost:3099/api/health)
+            echo "Respuesta /api/health: ${API_HEALTH_BODY}"
+          else
+            echo "::notice::El endpoint /api/health no está definido en este entrypoint; /health respondió correctamente."
+          fi
+
+      - name: Limpiar contenedor MongoDB temporal
+        if: always()
+        shell: bash
+        run: docker rm -f agrobpa-postmerge-mongo >/dev/null 2>&1 || true
+
+      - name: Generar reporte post-merge
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p post-merge-reports
+          cat > post-merge-reports/summary.json << EOF
+          {
+            "branch": "${{ github.ref_name }}",
+            "commit": "${{ github.sha }}",
+            "appDir": "${{ steps.detect.outputs.app_dir }}",
+            "entrypoint": "${{ steps.detect.outputs.entry }}",
+            "status": "${{ job.status }}"
+          }
+          EOF
+
+          {
+            echo "### Validación Post-Merge (\`${{ github.ref_name }}\`)"
+            echo "- **Commit:** \`${{ github.sha }}\`"
+            echo "- **Entrypoint probado:** \`${{ steps.detect.outputs.app_dir }}/${{ steps.detect.outputs.entry }}\`"
+            echo "- **Resultado:** ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Conservar reporte post-merge
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: post-merge-report-${{ github.ref_name }}
+          path: post-merge-reports/
+          retention-days: 14
+          if-no-files-found: warn
