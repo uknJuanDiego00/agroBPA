@@ -48,7 +48,7 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Validar estructura, enlaces internos, Markdown y .env.example
+      - name: Validar estructura, enlaces, Markdown, .env.example y coherencia con código
         shell: bash
         run: |
           node -e '
@@ -57,14 +57,24 @@ jobs:
 
             let errors = 0;
             let warnings = 0;
+            const emptyFiles = [];
 
-            if (!fs.existsSync("README.md") || fs.statSync("README.md").size === 0) {
-              console.error("::error::[DOC_ERROR] Falta README.md o se encuentra vacío.");
+            if (!fs.existsSync("README.md")) {
+              console.error("::error::[DOC_ERROR] Falta README.md en la raíz del repositorio.");
+              errors++;
+            } else if (fs.statSync("README.md").size === 0) {
+              console.error("::error file=README.md::[DOC_ERROR] README.md existe pero está vacío (0 bytes).");
               errors++;
             }
 
             if (!fs.existsSync("CONTRIBUTING.md") || fs.statSync("CONTRIBUTING.md").size === 0) {
               console.error("::error::[DOC_ERROR] Falta CONTRIBUTING.md o se encuentra vacío.");
+              errors++;
+            }
+
+            // No exigir archivo .env real (prohibido subir credenciales)
+            if (fs.existsSync(".env") || fs.existsSync("backend/.env")) {
+              console.error("::error::[SECURITY_ERROR] Se encontró un archivo .env versionado; solo se permite .env.example sin secretos.");
               errors++;
             }
 
@@ -80,23 +90,25 @@ jobs:
 
             const allFiles = walk(".");
             const mdFiles = allFiles.filter((f) => f.endsWith(".md"));
+            let combinedDocs = "";
 
             for (const md of mdFiles) {
               const stat = fs.statSync(md);
               if (stat.size === 0) {
                 console.warn(`::warning file=${md}::[DOC_NOTICE] Archivo Markdown vacío (0 bytes): ${md}`);
+                emptyFiles.push(md);
                 warnings++;
                 continue;
               }
               const content = fs.readFileSync(md, "utf8");
-              // Validar bloques de código cerrados (número par de ```)
+              combinedDocs += "\n" + content;
+
               const fenceCount = (content.match(/^```/gm) || []).length;
               if (fenceCount % 2 !== 0) {
                 console.error(`::error file=${md}::[DOC_ERROR] Bloque de código Markdown sin cerrar en ${md}`);
                 errors++;
               }
 
-              // Validar enlaces relativos locales (excluyendo URLs http/https/mailto/anchors)
               const linkRegex = /\[[^\]]+\]\(([^)]+)\)/g;
               let m;
               while ((m = linkRegex.exec(content)) !== null) {
@@ -112,8 +124,10 @@ jobs:
               }
             }
 
-            // Validar .env.example si existe (sin imprimir valores)
+            // Validar .env.example y coherencia con documentación y config/env.js (si existen)
             const envExamples = [".env.example", "backend/.env.example"].filter((f) => fs.existsSync(f));
+            const documentedEnvVars = new Set();
+
             for (const envFile of envExamples) {
               const lines = fs.readFileSync(envFile, "utf8").split(/\r?\n/);
               for (let i = 0; i < lines.length; i++) {
@@ -123,8 +137,34 @@ jobs:
                 if (idx <= 0) {
                   console.error(`::error file=${envFile},line=${i + 1}::[DOC_ERROR] Formato inválido en ${envFile} línea ${i + 1}`);
                   errors++;
+                  continue;
                 }
+                const varName = line.slice(0, idx).trim();
+                documentedEnvVars.add(varName);
               }
+            }
+
+            // Detectar variables usadas realmente en el código (process.env.VAR) sin inventar variables
+            const codeEnvConfigs = ["config/env.js", "backend/config/env.js"].filter((f) => fs.existsSync(f));
+            const usedEnvVars = new Set();
+            for (const cfg of codeEnvConfigs) {
+              const txt = fs.readFileSync(cfg, "utf8");
+              const matches = txt.match(/process\.env\.([A-Z0-9_]+)/g) || [];
+              for (const m of matches) {
+                usedEnvVars.add(m.replace("process.env.", ""));
+              }
+            }
+
+            const missingInExample = [...usedEnvVars].filter((v) => envExamples.length > 0 && !documentedEnvVars.has(v));
+            if (missingInExample.length > 0) {
+              console.warn(`::warning::[DOC_NOTICE] Variables usadas en config/env.js no listadas en .env.example: ${missingInExample.join(", ")}`);
+              warnings++;
+            }
+
+            const missingInDocs = [...documentedEnvVars].filter((v) => !combinedDocs.includes(v));
+            if (missingInDocs.length > 0) {
+              console.warn(`::warning::[DOC_NOTICE] Variables de .env.example sin mención en archivos .md: ${missingInDocs.join(", ")}`);
+              warnings++;
             }
 
             // Validar sintaxis JSON si existe OpenAPI/Swagger JSON
@@ -140,11 +180,14 @@ jobs:
             }
 
             fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
-              "### Validación de Documentación",
+              "### Validación de Documentación y Variables de Entorno",
+              `- **README.md presente y no vacío:** ${fs.existsSync("README.md") && fs.statSync("README.md").size > 0}`,
               `- **Archivos Markdown revisados:** ${mdFiles.length}`,
-              `- **Archivos .env.example detectados:** ${envExamples.length}`,
-              `- **Advertencias (archivos vacíos):** ${warnings}`,
-              `- **Errores detectados:** ${errors}`
+              `- **Archivos Markdown vacíos:** ${emptyFiles.length ? emptyFiles.join(", ") : "ninguno"}`,
+              `- **Archivos .env.example detectados:** ${envExamples.length ? envExamples.join(", ") : "ninguno (pendiente de backend)"}`,
+              `- **Variables en código (config/env.js):** ${usedEnvVars.size}`,
+              `- **Advertencias:** ${warnings}`,
+              `- **Errores bloqueantes:** ${errors}`
             ].join("\n") + "\n");
 
             if (errors > 0) process.exit(1);

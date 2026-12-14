@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Exclusión acotada únicamente a los 3 literales históricos de prueba del commit inicial de workflows (no excluye archivos ni rutas)."
+regexTarget = "secret"
+regexes = [
+  '''^ci-(?:ephemeral-(?:db-)?test|postmerge-smoke)-secret-agrobpa-(?:minimum-)?32-?chars$'''
+]

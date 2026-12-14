@@ -1,0 +1,282 @@
+name: Detect Project Structure
+
+on:
+  workflow_call:
+    outputs:
+      has_pkg:
+        description: Indica si existe package.json ejecutable
+        value: ${{ jobs.detect.outputs.has_pkg }}
+      app_dir:
+        description: Directorio del proyecto Node.js (., backend u otra carpeta válida)
+        value: ${{ jobs.detect.outputs.app_dir }}
+      package_manager:
+        description: Gestor de paquetes detectado (npm, yarn, pnpm)
+        value: ${{ jobs.detect.outputs.package_manager }}
+      has_lock:
+        description: Indica si existe lockfile reproducible
+        value: ${{ jobs.detect.outputs.has_lock }}
+      lock_path:
+        description: Ruta relativa al lockfile detectado
+        value: ${{ jobs.detect.outputs.lock_path }}
+      node_version:
+        description: Versión mayor de Node.js requerida o recomendada
+        value: ${{ jobs.detect.outputs.node_version }}
+      has_mongoose:
+        description: Indica si el proyecto utiliza mongoose
+        value: ${{ jobs.detect.outputs.has_mongoose }}
+      has_sequelize:
+        description: Indica si el proyecto utiliza sequelize
+        value: ${{ jobs.detect.outputs.has_sequelize }}
+      has_vitest:
+        description: Indica si utiliza vitest
+        value: ${{ jobs.detect.outputs.has_vitest }}
+      has_jest:
+        description: Indica si utiliza jest
+        value: ${{ jobs.detect.outputs.has_jest }}
+      has_lint_script:
+        description: Indica si package.json define script lint
+        value: ${{ jobs.detect.outputs.has_lint_script }}
+      has_format_script:
+        description: Indica si package.json define script format:check
+        value: ${{ jobs.detect.outputs.has_format_script }}
+      has_build_script:
+        description: Indica si package.json define script build
+        value: ${{ jobs.detect.outputs.has_build_script }}
+      has_test_run_script:
+        description: Indica si package.json define script test:run
+        value: ${{ jobs.detect.outputs.has_test_run_script }}
+      has_test_script:
+        description: Indica si package.json define script test
+        value: ${{ jobs.detect.outputs.has_test_script }}
+      has_coverage_script:
+        description: Indica si package.json define script coverage o @vitest/coverage-v8
+        value: ${{ jobs.detect.outputs.has_coverage_script }}
+      entry_file:
+        description: Archivo principal de entrada (main, server.js o app.js)
+        value: ${{ jobs.detect.outputs.entry_file }}
+      start_script:
+        description: Script start definido en package.json
+        value: ${{ jobs.detect.outputs.start_script }}
+      health_endpoints:
+        description: Rutas de salud reales detectadas en código (/health,/api/health)
+        value: ${{ jobs.detect.outputs.health_endpoints }}
+      test_count:
+        description: Número de archivos de prueba no vacíos
+        value: ${{ jobs.detect.outputs.test_count }}
+      js_count:
+        description: Número de archivos JS/MJS/CJS no vacíos
+        value: ${{ jobs.detect.outputs.js_count }}
+      project_status:
+        description: Estado general (ready, missing_lockfile, no_project)
+        value: ${{ jobs.detect.outputs.project_status }}
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: detect-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    name: Detección Centralizada de Proyecto y Entorno
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      has_pkg: ${{ steps.scan.outputs.has_pkg }}
+      app_dir: ${{ steps.scan.outputs.app_dir }}
+      package_manager: ${{ steps.scan.outputs.package_manager }}
+      has_lock: ${{ steps.scan.outputs.has_lock }}
+      lock_path: ${{ steps.scan.outputs.lock_path }}
+      node_version: ${{ steps.scan.outputs.node_version }}
+      has_mongoose: ${{ steps.scan.outputs.has_mongoose }}
+      has_sequelize: ${{ steps.scan.outputs.has_sequelize }}
+      has_vitest: ${{ steps.scan.outputs.has_vitest }}
+      has_jest: ${{ steps.scan.outputs.has_jest }}
+      has_lint_script: ${{ steps.scan.outputs.has_lint_script }}
+      has_format_script: ${{ steps.scan.outputs.has_format_script }}
+      has_build_script: ${{ steps.scan.outputs.has_build_script }}
+      has_test_run_script: ${{ steps.scan.outputs.has_test_run_script }}
+      has_test_script: ${{ steps.scan.outputs.has_test_script }}
+      has_coverage_script: ${{ steps.scan.outputs.has_coverage_script }}
+      entry_file: ${{ steps.scan.outputs.entry_file }}
+      start_script: ${{ steps.scan.outputs.start_script }}
+      health_endpoints: ${{ steps.scan.outputs.health_endpoints }}
+      test_count: ${{ steps.scan.outputs.test_count }}
+      js_count: ${{ steps.scan.outputs.js_count }}
+      project_status: ${{ steps.scan.outputs.project_status }}
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Analizar estructura, scripts, gestor y endpoints del repositorio
+        id: scan
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+
+            const ignoredDirs = new Set(["node_modules", ".git", "dist", "build", "coverage", ".github", "docs"]);
+
+            function findPackageDirs(base = ".", depth = 0, found = []) {
+              if (depth > 2) return found;
+              const pkgPath = path.join(base, "package.json");
+              if (fs.existsSync(pkgPath) && fs.statSync(pkgPath).size > 0) {
+                found.push(base === "." ? "." : base.replace(/^\.\//, ""));
+              }
+              for (const entry of fs.readdirSync(base, { withFileTypes: true })) {
+                if (!entry.isDirectory() || ignoredDirs.has(entry.name)) continue;
+                findPackageDirs(path.join(base, entry.name), depth + 1, found);
+              }
+              return found;
+            }
+
+            const candidates = findPackageDirs(".");
+            // Prioridad: backend/ -> raíz . -> otra carpeta válida
+            let appDir = "";
+            if (candidates.includes("backend")) appDir = "backend";
+            else if (candidates.includes(".")) appDir = ".";
+            else if (candidates.length > 0) appDir = candidates[0];
+
+            function walkFiles(dir, acc = []) {
+              if (!dir || !fs.existsSync(dir)) return acc;
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (entry.name === "node_modules" || entry.name === ".git") continue;
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walkFiles(full, acc);
+                else acc.push(full);
+              }
+              return acc;
+            }
+
+            const repoFiles = walkFiles(".");
+            const jsFiles = repoFiles.filter((f) => /\.(js|mjs|cjs)$/.test(f) && fs.statSync(f).size > 0);
+
+            if (!appDir) {
+              const out = {
+                has_pkg: "false",
+                app_dir: "",
+                package_manager: "none",
+                has_lock: "false",
+                lock_path: "",
+                node_version: "20",
+                has_mongoose: "false",
+                has_sequelize: "false",
+                has_vitest: "false",
+                has_jest: "false",
+                has_lint_script: "false",
+                has_format_script: "false",
+                has_build_script: "false",
+                has_test_run_script: "false",
+                has_test_script: "false",
+                has_coverage_script: "false",
+                entry_file: "",
+                start_script: "",
+                health_endpoints: "",
+                test_count: "0",
+                js_count: String(jsFiles.length),
+                project_status: "no_project"
+              };
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(out).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
+                "### Detección de Entorno y Proyecto",
+                "- **Estado:** `no_project` (validación pendiente de implementación)",
+                "- **Motivo:** No se encontró `package.json` en `backend/`, raíz ni subcarpetas válidas.",
+                `- **Archivos JS no vacíos encontrados:** ${jsFiles.length}`
+              ].join("\n") + "\n");
+              process.exit(0);
+            }
+
+            const pkgFile = path.join(appDir, "package.json");
+            const pkg = JSON.parse(fs.readFileSync(pkgFile, "utf8"));
+            const scripts = pkg.scripts || {};
+            const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+
+            let pkgMgr = "npm";
+            let lockRel = "";
+            if (fs.existsSync(path.join(appDir, "package-lock.json"))) {
+              pkgMgr = "npm";
+              lockRel = path.posix.join(appDir === "." ? "" : appDir, "package-lock.json");
+            } else if (fs.existsSync(path.join(appDir, "yarn.lock"))) {
+              pkgMgr = "yarn";
+              lockRel = path.posix.join(appDir === "." ? "" : appDir, "yarn.lock");
+            } else if (fs.existsSync(path.join(appDir, "pnpm-lock.yaml"))) {
+              pkgMgr = "pnpm";
+              lockRel = path.posix.join(appDir === "." ? "" : appDir, "pnpm-lock.yaml");
+            }
+
+            let nodeVersion = "20";
+            for (const nvFile of [path.join(appDir, ".nvmrc"), path.join(appDir, ".node-version"), ".nvmrc", ".node-version"]) {
+              if (fs.existsSync(nvFile)) {
+                const raw = fs.readFileSync(nvFile, "utf8").trim().replace(/^v/, "");
+                const m = raw.match(/^(\d+)/);
+                if (m) { nodeVersion = m[1]; break; }
+              }
+            }
+            if (pkg.engines && pkg.engines.node) {
+              const m = String(pkg.engines.node).match(/(\d{2})/);
+              if (m && Number(m[1]) >= 20) nodeVersion = m[1];
+            }
+
+            const appFiles = walkFiles(appDir);
+            const testFiles = appFiles.filter((f) => /\.(test|spec)\.(js|mjs|cjs|ts)$/.test(f) && fs.statSync(f).size > 0);
+            const appJsFiles = appFiles.filter((f) => /\.(js|mjs|cjs)$/.test(f) && fs.statSync(f).size > 0);
+
+            let entryFile = "";
+            for (const candidate of [pkg.main, "server.js", "app.js", "index.js", "src/server.js", "src/app.js"]) {
+              if (!candidate) continue;
+              const p = path.join(appDir, candidate);
+              if (fs.existsSync(p) && fs.statSync(p).size > 0) {
+                entryFile = candidate;
+                break;
+              }
+            }
+
+            const healthSet = new Set();
+            for (const f of appJsFiles) {
+              const txt = fs.readFileSync(f, "utf8");
+              if (/[\x27"\x60]\/health[\x27"\x60]/.test(txt)) healthSet.add("/health");
+              if (/[\x27"\x60]\/api\/health[\x27"\x60]/.test(txt)) healthSet.add("/api/health");
+            }
+
+            const hasLock = Boolean(lockRel);
+            const status = hasLock ? "ready" : "missing_lockfile";
+            const out = {
+              has_pkg: "true",
+              app_dir: appDir,
+              package_manager: pkgMgr,
+              has_lock: String(hasLock),
+              lock_path: lockRel,
+              node_version: nodeVersion,
+              has_mongoose: String(Boolean(deps.mongoose)),
+              has_sequelize: String(Boolean(deps.sequelize)),
+              has_vitest: String(Boolean(deps.vitest)),
+              has_jest: String(Boolean(deps.jest)),
+              has_lint_script: String(Boolean(scripts.lint)),
+              has_format_script: String(Boolean(scripts["format:check"])),
+              has_build_script: String(Boolean(scripts.build)),
+              has_test_run_script: String(Boolean(scripts["test:run"])),
+              has_test_script: String(Boolean(scripts.test)),
+              has_coverage_script: String(Boolean(scripts.coverage || deps["@vitest/coverage-v8"])),
+              entry_file: entryFile,
+              start_script: String(scripts.start || "").replace(/[\r\n=]/g, " "),
+              health_endpoints: Array.from(healthSet).join(","),
+              test_count: String(testFiles.length),
+              js_count: String(jsFiles.length),
+              project_status: status
+            };
+
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(out).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
+              "### Detección de Entorno y Proyecto",
+              `- **Directorio:** \`${appDir}\``,
+              `- **Gestor de paquetes:** \`${pkgMgr}\` (lockfile: \`${lockRel || "faltante"}\`)`,
+              `- **Node.js objetivo:** \`${nodeVersion}.x\``,
+              `- **Entrypoint:** \`${entryFile || "no detectado"}\``,
+              `- **Endpoints de salud detectados:** \`${out.health_endpoints || "ninguno"}\``,
+              `- **Archivos de prueba:** ${testFiles.length}`,
+              `- **Estado:** \`${status}\``
+            ].join("\n") + "\n");
+          '

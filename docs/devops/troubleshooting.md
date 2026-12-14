@@ -6,7 +6,9 @@ Todos los workflows de AgroBPA etiquetan los fallos con códigos de categoría e
 
 | Prefijo en Log | Significado | Causa habitual | Solución recomendada |
 | :--- | :--- | :--- | :--- |
-| `[CONFIG_ERROR]` | Error de configuración o estructura | Falta `package.json`, falta entrypoint (`server.js`/`app.js`), rama origen inválida o secreto de ambiente faltante. | Verificar que la rama actual incluya el backend integrado o revisar los secretos en el GitHub Environment. |
+| `[PENDING_IMPLEMENTATION]` | Validación pendiente por falta de implementación | No existe `package.json`, servidor ejecutable o endpoint de salud todavía en la rama actual. | Integrar el código del backend en `develop`; no corresponde a un fallo de código ni de despliegue. |
+| `[NOT_APPLICABLE]` | Validación no aplicable en el módulo actual | El paquete detectado usa un motor distinto (p. ej. Sequelize en lugar de Mongoose) o no hay archivos JS aún. | Verificar si el workflow corresponde al stack integrado. |
+| `[CONFIG_ERROR]` | Error de configuración o estructura | Falta entrypoint (`server.js`/`app.js`), rama origen inválida o secreto de ambiente faltante. | Revisar estructura del paquete o secretos en el GitHub Environment. |
 | `[DEPENDENCY_ERROR]` | Error de dependencias | Falta `package-lock.json` para `npm ci` o inconsistencia con `package.json`. | Ejecutar `npm install` localmente en el directorio del paquete y versionar `package-lock.json`. |
 | `[CODE_ERROR]` | Error de sintaxis o arranque | Error reportado por `node --check` o caída del proceso al iniciar en [post-merge.yml](../../.github/workflows/post-merge.yml). | Revisar archivo y línea indicados en la anotación `::error file=...::`. |
 | `[TEST_ERROR]` | Error en pruebas automatizadas | Fallo en aserciones Vitest/Supertest o ausencia de archivos de prueba. | Reproducir localmente con `npm run test:run` dentro del directorio del backend. |

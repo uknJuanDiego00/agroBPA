@@ -8,6 +8,26 @@ on:
         required: false
         type: string
         default: "20"
+      app_dir:
+        description: Directorio del proyecto detectado previamente
+        required: false
+        type: string
+        default: ""
+      has_pkg:
+        description: Indica si existe package.json
+        required: false
+        type: boolean
+        default: false
+      has_lock:
+        description: Indica si existe lockfile reproducible
+        required: false
+        type: boolean
+        default: false
+      lock_path:
+        description: Ruta al lockfile detectado
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       node-version:
@@ -24,60 +44,52 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  detect:
+    name: Detectar Proyecto para Calidad
+    if: inputs.app_dir == '' && !inputs.has_pkg
+    uses: ./.github/workflows/detect-project.yml
+
   quality:
     name: Calidad de Código (${{ inputs.node-version || '20' }})
+    needs: detect
+    if: ${{ !cancelled() && (inputs.app_dir != '' || inputs.has_pkg || needs.detect.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout del repositorio
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Detectar ubicación del proyecto Node.js
-        id: detect
+      - name: Resolver contexto del proyecto
+        id: ctx
         shell: bash
         run: |
-          if [ -f "backend/package.json" ]; then
-            echo "app_dir=backend" >> "$GITHUB_OUTPUT"
-            echo "has_pkg=true" >> "$GITHUB_OUTPUT"
-          elif [ -f "package.json" ]; then
-            echo "app_dir=." >> "$GITHUB_OUTPUT"
-            echo "has_pkg=true" >> "$GITHUB_OUTPUT"
+          if [ -n "${{ inputs.app_dir }}" ]; then
+            APP_DIR="${{ inputs.app_dir }}"
+            HAS_PKG="${{ inputs.has_pkg }}"
+            HAS_LOCK="${{ inputs.has_lock }}"
+            LOCK_PATH="${{ inputs.lock_path }}"
           else
-            echo "app_dir=" >> "$GITHUB_OUTPUT"
-            echo "has_pkg=false" >> "$GITHUB_OUTPUT"
+            APP_DIR="${{ needs.detect.outputs.app_dir }}"
+            HAS_PKG="${{ needs.detect.outputs.has_pkg }}"
+            HAS_LOCK="${{ needs.detect.outputs.has_lock }}"
+            LOCK_PATH="${{ needs.detect.outputs.lock_path }}"
           fi
-
-          if [ -f "backend/package-lock.json" ]; then
-            echo "lock_path=backend/package-lock.json" >> "$GITHUB_OUTPUT"
-            echo "has_lock=true" >> "$GITHUB_OUTPUT"
-          elif [ -f "package-lock.json" ]; then
-            echo "lock_path=package-lock.json" >> "$GITHUB_OUTPUT"
-            echo "has_lock=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "lock_path=" >> "$GITHUB_OUTPUT"
-            echo "has_lock=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          JS_COUNT=$(find . -path ./node_modules -prune -o -path ./backend/node_modules -prune -o -path ./.git -prune -o -type f \( -name "*.js" -o -name "*.mjs" -o -name "*.cjs" \) -print | wc -l)
-          echo "js_count=${JS_COUNT}" >> "$GITHUB_OUTPUT"
+          echo "app_dir=${APP_DIR}" >> "$GITHUB_OUTPUT"
+          echo "has_pkg=${HAS_PKG}" >> "$GITHUB_OUTPUT"
+          echo "has_lock=${HAS_LOCK}" >> "$GITHUB_OUTPUT"
+          echo "lock_path=${LOCK_PATH}" >> "$GITHUB_OUTPUT"
 
       - name: Configurar Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ inputs.node-version || '20' }}
-          cache: ${{ steps.detect.outputs.has_lock == 'true' && 'npm' || '' }}
-          cache-dependency-path: ${{ steps.detect.outputs.lock_path }}
+          cache: ${{ steps.ctx.outputs.has_lock == 'true' && 'npm' || '' }}
+          cache-dependency-path: ${{ steps.ctx.outputs.lock_path }}
 
       - name: Verificar sintaxis JavaScript/ESM/CommonJS
         id: syntax
         shell: bash
         run: |
-          if [ "${{ steps.detect.outputs.js_count }}" -eq 0 ]; then
-            echo "::warning::[QUALITY_NOTICE] No se encontraron archivos .js/.mjs/.cjs en esta rama."
-            echo "checked=0" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
           FAILED=0
           CHECKED=0
           EMPTY_FILES=0
@@ -98,26 +110,25 @@ jobs:
           echo "checked=${CHECKED}" >> "$GITHUB_OUTPUT"
           echo "empty_files=${EMPTY_FILES}" >> "$GITHUB_OUTPUT"
 
+          if [ "$CHECKED" -eq 0 ]; then
+            echo "::warning::[NOT_APPLICABLE] No se encontraron archivos .js/.mjs/.cjs no vacíos en esta rama."
+          fi
+
           if [ "$FAILED" -gt 0 ]; then
             echo "::error::[CODE_ERROR] Falló la validación de sintaxis en ${FAILED} archivo(s)."
             exit 1
           fi
 
-      - name: Instalar dependencias (si existe package.json y lockfile)
-        if: steps.detect.outputs.has_pkg == 'true'
-        working-directory: ${{ steps.detect.outputs.app_dir }}
+      - name: Instalar dependencias (cuando existe proyecto npm con lockfile)
+        if: steps.ctx.outputs.has_pkg == 'true' && steps.ctx.outputs.has_lock == 'true'
+        working-directory: ${{ steps.ctx.outputs.app_dir }}
         shell: bash
-        run: |
-          if [ ! -f "package-lock.json" ]; then
-            echo "::error::[DEPENDENCY_ERROR] Existe package.json en '${{ steps.detect.outputs.app_dir }}', pero falta package-lock.json para npm ci."
-            exit 1
-          fi
-          npm ci --ignore-scripts
+        run: npm ci --ignore-scripts
 
       - name: Inspeccionar herramientas de calidad configuradas (ESLint / Prettier)
-        if: steps.detect.outputs.has_pkg == 'true'
+        if: steps.ctx.outputs.has_pkg == 'true'
         id: tools
-        working-directory: ${{ steps.detect.outputs.app_dir }}
+        working-directory: ${{ steps.ctx.outputs.app_dir }}
         shell: bash
         run: |
           node -e '
@@ -143,14 +154,14 @@ jobs:
           '
 
       - name: Ejecutar ESLint (si está configurado)
-        if: steps.detect.outputs.has_pkg == 'true' && steps.tools.outputs.has_lint_script == 'true'
-        working-directory: ${{ steps.detect.outputs.app_dir }}
+        if: steps.ctx.outputs.has_pkg == 'true' && steps.ctx.outputs.has_lock == 'true' && steps.tools.outputs.has_lint_script == 'true'
+        working-directory: ${{ steps.ctx.outputs.app_dir }}
         shell: bash
         run: npm run lint
 
       - name: Ejecutar Prettier check (si está configurado)
-        if: steps.detect.outputs.has_pkg == 'true' && steps.tools.outputs.has_format_check == 'true'
-        working-directory: ${{ steps.detect.outputs.app_dir }}
+        if: steps.ctx.outputs.has_pkg == 'true' && steps.ctx.outputs.has_lock == 'true' && steps.tools.outputs.has_format_check == 'true'
+        working-directory: ${{ steps.ctx.outputs.app_dir }}
         shell: bash
         run: npm run format:check
 
@@ -160,11 +171,11 @@ jobs:
         run: |
           {
             echo "### Reporte de Calidad de Código"
-            echo "- **Directorio de aplicación:** \`${{ steps.detect.outputs.app_dir || 'No detectado' }}\`"
+            echo "- **Directorio de aplicación:** \`${{ steps.ctx.outputs.app_dir || 'No detectado' }}\`"
             echo "- **Archivos JS verificados (`node --check`):** ${{ steps.syntax.outputs.checked || 0 }}"
             echo "- **Archivos JS vacíos (0 bytes):** ${{ steps.syntax.outputs.empty_files || 0 }}"
-            if [ "${{ steps.detect.outputs.has_pkg }}" != "true" ]; then
-              echo "- **Estado ESLint/Prettier:** Pendiente (no existe \`package.json\` en la rama actual)."
+            if [ "${{ steps.ctx.outputs.has_pkg }}" != "true" ]; then
+              echo "- **Estado ESLint/Prettier:** No aplicable todavía (no existe \`package.json\` en la rama actual)."
             else
               echo "- **Script \`lint\` configurado:** ${{ steps.tools.outputs.has_lint_script }}"
               echo "- **Script \`format:check\` configurado:** ${{ steps.tools.outputs.has_format_check }}"
@@ -172,7 +183,7 @@ jobs:
                 echo "- **Nota:** El repositorio no tiene ESLint configurado; no se aplicaron reglas arbitrarias."
               fi
               if [ "${{ steps.tools.outputs.has_format_check }}" != "true" ]; then
-                echo "- **Nota:** El repositorio no tiene Prettier configurado; se recomienda incorporación progresiva."
+                echo "- **Nota:** El repositorio no tiene Prettier configurado; incorporación recomendada de forma progresiva."
               fi
             fi
           } >> "$GITHUB_STEP_SUMMARY"

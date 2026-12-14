@@ -2,6 +2,17 @@ name: Database Tests (MongoDB)
 
 on:
   workflow_call:
+    inputs:
+      app_dir:
+        description: Directorio del proyecto detectado previamente
+        required: false
+        type: string
+        default: ""
+      lock_path:
+        description: Ruta al lockfile detectado previamente
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
 
 permissions:
@@ -12,62 +23,57 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  detect:
+    name: Detectar Configuración de Base de Datos
+    if: inputs.app_dir == ''
+    uses: ./.github/workflows/detect-project.yml
+
   mongodb-validation:
     name: Validación de MongoDB y Transacciones (Replica Set)
+    needs: detect
+    if: ${{ !cancelled() && (inputs.app_dir != '' || needs.detect.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout del repositorio
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Detectar proyecto y configuración de MongoDB
-        id: detect
+      - name: Resolver contexto de proyecto y generar secreto efímero
+        id: ctx
         shell: bash
         run: |
-          if [ -f "backend/package.json" ]; then
-            echo "app_dir=backend" >> "$GITHUB_OUTPUT"
-            echo "has_pkg=true" >> "$GITHUB_OUTPUT"
-          elif [ -f "package.json" ]; then
-            echo "app_dir=." >> "$GITHUB_OUTPUT"
-            echo "has_pkg=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "app_dir=" >> "$GITHUB_OUTPUT"
-            echo "has_pkg=false" >> "$GITHUB_OUTPUT"
+          APP_DIR="${{ inputs.app_dir || needs.detect.outputs.app_dir }}"
+          LOCK_PATH="${{ inputs.lock_path || needs.detect.outputs.lock_path }}"
+          if [ -z "$APP_DIR" ]; then
+            echo "::error::[PENDING_IMPLEMENTATION] No existe proyecto Node.js en esta rama para validar MongoDB."
+            exit 1
           fi
-
-          if [ -f "backend/package-lock.json" ]; then
-            echo "lock_path=backend/package-lock.json" >> "$GITHUB_OUTPUT"
-            echo "has_lock=true" >> "$GITHUB_OUTPUT"
-          elif [ -f "package-lock.json" ]; then
-            echo "lock_path=package-lock.json" >> "$GITHUB_OUTPUT"
-            echo "has_lock=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "lock_path=" >> "$GITHUB_OUTPUT"
-            echo "has_lock=false" >> "$GITHUB_OUTPUT"
+          if [ -z "$LOCK_PATH" ] || [ ! -f "$LOCK_PATH" ]; then
+            echo "::error::[DEPENDENCY_ERROR] Falta lockfile reproducible para '${APP_DIR}'."
+            exit 1
           fi
+          echo "app_dir=${APP_DIR}" >> "$GITHUB_OUTPUT"
+          echo "lock_path=${LOCK_PATH}" >> "$GITHUB_OUTPUT"
 
-      - name: Validar existencia de proyecto Node.js
-        if: steps.detect.outputs.has_pkg != 'true' || steps.detect.outputs.has_lock != 'true'
-        shell: bash
-        run: |
-          echo "::error::[CONFIG_ERROR] No se encontró package.json o package-lock.json para validar la base de datos MongoDB."
-          exit 1
+          EPHEMERAL_JWT=$(node -e 'console.log(require("node:crypto").randomBytes(32).toString("hex"))')
+          echo "::add-mask::${EPHEMERAL_JWT}"
+          echo "JWT_SECRET=${EPHEMERAL_JWT}" >> "$GITHUB_ENV"
 
       - name: Configurar Node.js 20
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "20"
           cache: npm
-          cache-dependency-path: ${{ steps.detect.outputs.lock_path }}
+          cache-dependency-path: ${{ steps.ctx.outputs.lock_path }}
 
       - name: Instalar dependencias
-        working-directory: ${{ steps.detect.outputs.app_dir }}
+        working-directory: ${{ steps.ctx.outputs.app_dir }}
         shell: bash
         run: npm ci
 
-      - name: Validar presencia de Mongoose, esquemas, validadores e infraestructura de pruebas DB
+      - name: Validar presencia de Mongoose y motor compatible
         id: db_inspect
-        working-directory: ${{ steps.detect.outputs.app_dir }}
+        working-directory: ${{ steps.ctx.outputs.app_dir }}
         shell: bash
         run: |
           node -e '
@@ -79,7 +85,7 @@ jobs:
             const hasSequelize = Boolean(deps.sequelize);
 
             if (hasSequelize && !hasMongoose) {
-              console.error("::error::[CONFIG_ERROR] El paquete detectado usa Sequelize en lugar de Mongoose/MongoDB.");
+              console.error("::error::[NOT_APPLICABLE] El paquete detectado usa Sequelize en lugar de Mongoose/MongoDB.");
               process.exit(1);
             }
             if (!hasMongoose) {
@@ -119,12 +125,11 @@ jobs:
           exit 1
 
       - name: Verificar validadores $jsonSchema, índices y transacciones contra MongoDB Replica Set real
-        working-directory: ${{ steps.detect.outputs.app_dir }}
+        working-directory: ${{ steps.ctx.outputs.app_dir }}
         shell: bash
         env:
           NODE_ENV: test
           MONGODB_CNX: mongodb://localhost:27018/agrobpa_ci_test?replicaSet=rs0
-          JWT_SECRET: ci-ephemeral-db-test-secret-agrobpa-32chars
         run: |
           node --input-type=module -e '
             import fs from "node:fs";
@@ -135,9 +140,7 @@ jobs:
             const status = await admin.command({ replSetGetStatus: 1 });
             if (!status.ok) throw new Error("Replica set no operativo");
 
-            function fsExists(p) { return fs.existsSync(p); }
-
-            if (fsExists("database/baseAgroBPA.js")) {
+            if (fs.existsSync("database/baseAgroBPA.js")) {
               const mod = await import("./database/baseAgroBPA.js");
               if (typeof mod.ensureCollectionValidators === "function") {
                 await mod.ensureCollectionValidators();
@@ -145,7 +148,6 @@ jobs:
               }
             }
 
-            // Verificar soporte real de transacciones en MongoDB Replica Set
             const session = await mongoose.startSession();
             await session.withTransaction(async () => {
               await mongoose.connection.db.collection("_ci_tx_probe").insertOne({ ok: true, ts: new Date() }, { session });
@@ -160,23 +162,18 @@ jobs:
           }
 
       - name: Ejecutar pruebas de integración de base de datos con Vitest
-        working-directory: ${{ steps.detect.outputs.app_dir }}
+        working-directory: ${{ steps.ctx.outputs.app_dir }}
         shell: bash
         env:
           NODE_ENV: test
           MONGODB_CNX: mongodb://localhost:27018/agrobpa_ci_test?replicaSet=rs0
-          JWT_SECRET: ci-ephemeral-db-test-secret-agrobpa-32chars
           JWT_EXPIRA: 1h
           JWT_REFRESH_EXPIRA: 1d
           MAX_LOGIN_ATTEMPTS: "5"
           LOGIN_WINDOW_MINUTES: "15"
           LOGIN_LOCK_MINUTES: "15"
           BCRYPT_SALT_ROUNDS: "4"
-        run: |
-          if [ "${{ steps.db_inspect.outputs.has_mem_server }}" = "true" ]; then
-            echo "[MongoDB] Ejecutando suite de integración (usa MongoMemoryReplSet configurado en vitest)."
-          fi
-          npx vitest run
+        run: npx vitest run
 
       - name: Limpiar contenedor temporal de MongoDB Replica Set
         if: always()
@@ -189,7 +186,7 @@ jobs:
         run: |
           {
             echo "### Validación de Base de Datos (MongoDB)"
-            echo "- **Directorio:** \`${{ steps.detect.outputs.app_dir }}\`"
+            echo "- **Directorio:** \`${{ steps.ctx.outputs.app_dir || 'No detectado' }}\`"
             echo "- **Mongoose detectado:** ${{ steps.db_inspect.outputs.has_mongoose || 'false' }}"
             echo "- **mongodb-memory-server detectado:** ${{ steps.db_inspect.outputs.has_mem_server || 'false' }}"
             echo "- **Prueba de Replica Set (transacciones):** ejecutada contra instancia efímera aislada \`mongo:7.0\` (\`rs0\`)."

@@ -8,6 +8,16 @@ on:
         required: false
         type: string
         default: "20"
+      app_dir:
+        description: Directorio del proyecto detectado previamente
+        required: false
+        type: string
+        default: ""
+      lock_path:
+        description: Ruta al lockfile detectado previamente
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       node-version:
@@ -24,13 +34,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  detect:
+    name: Detectar Proyecto para Pruebas
+    if: inputs.app_dir == ''
+    uses: ./.github/workflows/detect-project.yml
+
   tests:
     name: Pruebas Automatizadas (Node ${{ inputs.node-version || '20' }})
+    needs: detect
+    if: ${{ !cancelled() && (inputs.app_dir != '' || needs.detect.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       NODE_ENV: test
-      JWT_SECRET: ci-ephemeral-test-secret-agrobpa-minimum-32-chars
       JWT_EXPIRA: 1h
       JWT_REFRESH_EXPIRA: 1d
       MAX_LOGIN_ATTEMPTS: "5"
@@ -41,54 +57,42 @@ jobs:
       - name: Checkout del repositorio
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Detectar proyecto y scripts de prueba
-        id: detect
+      - name: Resolver parámetros del proyecto y generar secreto efímero en memoria
+        id: ctx
         shell: bash
         run: |
-          if [ -f "backend/package.json" ]; then
-            echo "app_dir=backend" >> "$GITHUB_OUTPUT"
-            echo "has_pkg=true" >> "$GITHUB_OUTPUT"
-          elif [ -f "package.json" ]; then
-            echo "app_dir=." >> "$GITHUB_OUTPUT"
-            echo "has_pkg=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "app_dir=" >> "$GITHUB_OUTPUT"
-            echo "has_pkg=false" >> "$GITHUB_OUTPUT"
+          APP_DIR="${{ inputs.app_dir || needs.detect.outputs.app_dir }}"
+          LOCK_PATH="${{ inputs.lock_path || needs.detect.outputs.lock_path }}"
+          if [ -z "$APP_DIR" ]; then
+            echo "::error::[PENDING_IMPLEMENTATION] No existe package.json ejecutable en esta rama para ejecutar pruebas automatizadas."
+            exit 1
           fi
-
-          if [ -f "backend/package-lock.json" ]; then
-            echo "lock_path=backend/package-lock.json" >> "$GITHUB_OUTPUT"
-            echo "has_lock=true" >> "$GITHUB_OUTPUT"
-          elif [ -f "package-lock.json" ]; then
-            echo "lock_path=package-lock.json" >> "$GITHUB_OUTPUT"
-            echo "has_lock=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "lock_path=" >> "$GITHUB_OUTPUT"
-            echo "has_lock=false" >> "$GITHUB_OUTPUT"
+          if [ -z "$LOCK_PATH" ] || [ ! -f "$LOCK_PATH" ]; then
+            echo "::error::[DEPENDENCY_ERROR] Falta lockfile reproducible para instalar dependencias en '${APP_DIR}'."
+            exit 1
           fi
+          echo "app_dir=${APP_DIR}" >> "$GITHUB_OUTPUT"
+          echo "lock_path=${LOCK_PATH}" >> "$GITHUB_OUTPUT"
 
-      - name: Verificar existencia de infraestructura de proyecto
-        if: steps.detect.outputs.has_pkg != 'true' || steps.detect.outputs.has_lock != 'true'
-        shell: bash
-        run: |
-          echo "::error::[CONFIG_ERROR] No existe package.json o package-lock.json para ejecutar las pruebas automatizadas."
-          exit 1
+          EPHEMERAL_JWT=$(node -e 'console.log(require("node:crypto").randomBytes(32).toString("hex"))')
+          echo "::add-mask::${EPHEMERAL_JWT}"
+          echo "JWT_SECRET=${EPHEMERAL_JWT}" >> "$GITHUB_ENV"
 
       - name: Configurar Node.js ${{ inputs.node-version || '20' }}
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ inputs.node-version || '20' }}
           cache: npm
-          cache-dependency-path: ${{ steps.detect.outputs.lock_path }}
+          cache-dependency-path: ${{ steps.ctx.outputs.lock_path }}
 
       - name: Instalar dependencias con npm ci
-        working-directory: ${{ steps.detect.outputs.app_dir }}
+        working-directory: ${{ steps.ctx.outputs.app_dir }}
         shell: bash
         run: npm ci
 
       - name: Inspeccionar framework y archivos de prueba reales
         id: inspect
-        working-directory: ${{ steps.detect.outputs.app_dir }}
+        working-directory: ${{ steps.ctx.outputs.app_dir }}
         shell: bash
         run: |
           node -e '
@@ -113,16 +117,18 @@ jobs:
 
             const testFiles = collectTests(".");
             const hasVitest = Boolean(deps.vitest);
+            const hasJest = Boolean(deps.jest);
             const hasCoverage = Boolean(scripts.coverage || deps["@vitest/coverage-v8"]);
 
             if (testFiles.length === 0) {
-              console.error("::error::[TEST_ERROR] No existen archivos de prueba no vacíos (*.test.js / *.spec.js). No se permite omitir pruebas.");
+              console.error("::error::[TEST_ERROR] No existen archivos de prueba no vacíos (*.test.* / *.spec.*). No se permite aprobar sin pruebas.");
               process.exit(1);
             }
 
             fs.appendFileSync(process.env.GITHUB_OUTPUT, [
               `test_count=${testFiles.length}`,
               `has_vitest=${hasVitest}`,
+              `has_jest=${hasJest}`,
               `has_test_run=${Boolean(scripts["test:run"])}`,
               `has_test=${Boolean(scripts.test)}`,
               `has_coverage=${hasCoverage}`
@@ -131,7 +137,7 @@ jobs:
 
       - name: Ejecutar suite de pruebas (Vitest con reporte JUnit)
         if: steps.inspect.outputs.has_vitest == 'true'
-        working-directory: ${{ steps.detect.outputs.app_dir }}
+        working-directory: ${{ steps.ctx.outputs.app_dir }}
         shell: bash
         run: |
           mkdir -p test-results
@@ -143,17 +149,19 @@ jobs:
             npx vitest run --reporter=default --reporter=junit --outputFile=test-results/junit.xml
           fi
 
-      - name: Ejecutar pruebas con script npm configurado (si no es Vitest)
+      - name: Ejecutar pruebas con script npm o Jest (si no es Vitest)
         if: steps.inspect.outputs.has_vitest != 'true'
-        working-directory: ${{ steps.detect.outputs.app_dir }}
+        working-directory: ${{ steps.ctx.outputs.app_dir }}
         shell: bash
         run: |
           if [ "${{ steps.inspect.outputs.has_test_run }}" = "true" ]; then
             npm run test:run
           elif [ "${{ steps.inspect.outputs.has_test }}" = "true" ]; then
-            npm test -- --run || npm test
+            npm test
+          elif [ "${{ steps.inspect.outputs.has_jest }}" = "true" ]; then
+            npx jest --ci
           else
-            echo "::error::[CONFIG_ERROR] No existe script de pruebas compatible en package.json."
+            echo "::error::[CONFIG_ERROR] Existen archivos de prueba pero no hay framework ni script de ejecución en package.json."
             exit 1
           fi
 
@@ -163,19 +171,19 @@ jobs:
         run: |
           {
             echo "### Resultados de Pruebas Automatizadas (Node ${{ inputs.node-version || '20' }})"
-            echo "- **Directorio:** \`${{ steps.detect.outputs.app_dir }}\`"
+            echo "- **Directorio:** \`${{ steps.ctx.outputs.app_dir || 'No detectado' }}\`"
             echo "- **Archivos de prueba detectados:** ${{ steps.inspect.outputs.test_count || 0 }}"
             echo "- **Framework Vitest:** ${{ steps.inspect.outputs.has_vitest || 'false' }}"
             echo "- **Cobertura habilitada:** ${{ steps.inspect.outputs.has_coverage || 'false' }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Subir reportes y cobertura de pruebas
-        if: always()
+        if: always() && steps.ctx.outputs.app_dir != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-reports-node-${{ inputs.node-version || '20' }}
           path: |
-            ${{ steps.detect.outputs.app_dir }}/test-results/
-            ${{ steps.detect.outputs.app_dir }}/coverage/
+            ${{ steps.ctx.outputs.app_dir }}/test-results/
+            ${{ steps.ctx.outputs.app_dir }}/coverage/
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: ignore
